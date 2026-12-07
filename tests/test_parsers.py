@@ -36,6 +36,11 @@ LOCATIONS = (
     "US    United States        New York                       --        \n"
 )
 
+EXCLUSIONS_ADD_INVALID = (
+    "Skipped invalid exclusion: https://example.com/path\n"
+    "Some of the specified exclusions are invalid. To see supported formats, run `adguardvpn-cli site-exclusions add --help`\n"
+    "Nothing to change\n"
+)
 EXCLUSIONS_EMPTY = "Exclusions for \x1b[1mGENERAL\x1b[0m mode:\n\n"
 EXCLUSIONS_FULL = "Exclusions for \x1b[1mSELECTIVE\x1b[0m mode:\nexample.com\nbank.ru\n"
 
@@ -101,6 +106,35 @@ class ExclusionsParsing(unittest.TestCase):
     def test_input_split(self):
         self.assertEqual(AdGuard.split_exclusions_input("a.com, b.com  c.com;d.com"), ["a.com", "b.com", "c.com", "d.com"])
         self.assertEqual(AdGuard.split_exclusions_input("   "), [])
+
+
+    def test_normalize_urls_to_domains(self):
+        norm = AdGuard.normalize_exclusion
+        self.assertEqual(norm("https://Example.com/path?x=1#top"), "example.com")
+        self.assertEqual(norm("http://www.example.com:8080/"), "www.example.com")
+        self.assertEqual(norm("example.com/"), "example.com")
+        self.assertEqual(norm("user@example.com"), "example.com")
+        self.assertEqual(norm("Example.COM."), "example.com")
+        self.assertEqual(norm("*.example.com"), "*.example.com")
+
+    def test_normalize_keeps_ips_and_ranges(self):
+        norm = AdGuard.normalize_exclusion
+        self.assertEqual(norm("1.2.3.4"), "1.2.3.4")
+        self.assertEqual(norm("1.2.3.4:443"), "1.2.3.4:443")
+        self.assertEqual(norm("10.0.0.0/8"), "10.0.0.0/8")
+        self.assertEqual(norm("[::1]:80"), "[::1]:80")
+        self.assertEqual(norm("2001:db8::/32"), "2001:db8::/32")
+
+    def test_normalize_input_drops_duplicates(self):
+        self.assertEqual(
+            AdGuard.normalize_exclusions_input("https://a.com/x, a.com b.com/y"),
+            ["a.com", "b.com"],
+        )
+        self.assertEqual(AdGuard.normalize_exclusions_input(" ,; "), [])
+
+    def test_skipped_entries_are_reported(self):
+        self.assertEqual(AdGuard.parse_skipped_exclusions(EXCLUSIONS_ADD_INVALID), ["https://example.com/path"])
+        self.assertEqual(AdGuard.parse_skipped_exclusions("Successfully added 1 exclusions\n"), [])
 
 
 class Ipc(unittest.TestCase):

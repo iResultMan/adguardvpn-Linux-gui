@@ -47,6 +47,9 @@ CLI_PROJECT_URL = "https://github.com/AdguardTeam/AdGuardVPNCLI"
 CLI_INSTALL_COMMAND = ("curl -fsSL https://raw.githubusercontent.com/AdguardTeam/AdGuardVPNCLI/HEAD/"
                        "scripts/release/install.sh | sh -s -- -v")
 
+EXCLUSIONS_STATUS_STYLE = "color: #888888; font-size: 11px;"
+EXCLUSIONS_STATUS_STYLE_WARN = "color: #E57373; font-size: 11px;"
+
 SCROLLBAR_STYLE_HIDDEN = """
 QScrollBar:vertical {
     background: transparent;
@@ -169,6 +172,7 @@ STRINGS = {
         "exclusions_loading": "Загрузка списка исключений...",
         "exclusions_updating": "Обновление списка исключений...",
         "exclusions_error": "Ошибка при обновлении исключений. Попробуйте снова.",
+        "exclusions_rejected": "Не принято, неверный формат: {items}",
         "tray_tooltip_connected": "AdGuard VPN (Подключено к {location})",
         "tray_tooltip_disconnected": "AdGuard VPN (Отключено)",
         "no_connection": "Нет соединения",
@@ -253,6 +257,7 @@ STRINGS = {
         "exclusions_loading": "Loading exclusions...",
         "exclusions_updating": "Updating exclusions...",
         "exclusions_error": "Action failed. Try again.",
+        "exclusions_rejected": "Not accepted, invalid format: {items}",
         "tray_tooltip_connected": "AdGuard VPN (Connected to {location})",
         "tray_tooltip_disconnected": "AdGuard VPN (Disconnected)",
         "no_connection": "No connection",
@@ -472,6 +477,49 @@ def parse_exclusions_output(out_text):
 def split_exclusions_input(text):
     """Split user input "a.com, b.com c.com" into separate CLI arguments."""
     return [part for part in re.split(r'[\s,;]+', text or "") if part]
+
+
+_CIDR_RE = re.compile(r'^[0-9a-f:.]+/\d{1,3}$', re.I)
+_DOMAIN_PORT_RE = re.compile(r'^[^:\[\]]*[a-z][^:\[\]]*:\d+$', re.I)
+
+
+def normalize_exclusion(token):
+    """Reduce what people paste (a URL, "Site.com/path", "site.com:443") to the
+    bare domain the CLI accepts. IP addresses and CIDR ranges pass through.
+
+    The CLI rejects anything else with exit code 0, so without this a pasted
+    address looks like it was added while the list stays empty.
+    """
+    item = token.strip()
+    if _CIDR_RE.match(item):
+        return item
+    item = re.sub(r'^[a-z][a-z0-9+.-]*://', '', item, flags=re.I)
+    item = re.split(r'[/?#]', item, maxsplit=1)[0]
+    item = item.rsplit('@', 1)[-1]
+    if _DOMAIN_PORT_RE.match(item):
+        item = item.rsplit(':', 1)[0]
+    return item.rstrip('.').lower()
+
+
+def normalize_exclusions_input(text):
+    """split_exclusions_input() plus normalize_exclusion(), without duplicates."""
+    seen = []
+    for part in split_exclusions_input(text):
+        item = normalize_exclusion(part)
+        if item and item not in seen:
+            seen.append(item)
+    return seen
+
+
+def parse_skipped_exclusions(out_text):
+    """Entries the CLI refused in `site-exclusions add` ("Skipped invalid
+    exclusion: X"). The command still exits with 0 in that case."""
+    skipped = []
+    for line in strip_ansi(out_text).splitlines():
+        line = line.strip()
+        if line.lower().startswith("skipped invalid exclusion:"):
+            skipped.append(line.split(":", 1)[1].strip())
+    return skipped
 
 
 def parse_locations_output(out_text):
@@ -698,7 +746,7 @@ class VPNWorker(QThread):
     locations_updated = pyqtSignal(list)
     locations_refresh_finished = pyqtSignal(bool, int)
     exclusions_updated = pyqtSignal(str, list, bool)  # mode, items, ok
-    exclusions_action_finished = pyqtSignal(str, bool)
+    exclusions_action_finished = pyqtSignal(str, bool, list)  # action, ok, rejected entries
     action_finished = pyqtSignal(str)
     external_ip_updated = pyqtSignal(str, str, bool)
 
@@ -757,18 +805,22 @@ class VPNWorker(QThread):
         elif action == "refresh_external_ip":
             self.refresh_external_ip()
         elif action.startswith("add_exclusions:"):
-            exclusions = split_exclusions_input(action.split(":", 1)[1])
-            _, success = run_cli_command(["site-exclusions", "add"] + exclusions)
-            self.exclusions_action_finished.emit("add", success)
+            exclusions = normalize_exclusions_input(action.split(":", 1)[1])
+            if exclusions:
+                out, success = run_cli_command(["site-exclusions", "add"] + exclusions)
+                skipped = parse_skipped_exclusions(out)
+            else:
+                success, skipped = True, []
+            self.exclusions_action_finished.emit("add", success, skipped)
             self.refresh_exclusions()
         elif action.startswith("remove_exclusion:"):
             exclusion = action.split(":", 1)[1]
             _, success = run_cli_command(["site-exclusions", "remove", exclusion])
-            self.exclusions_action_finished.emit("remove", success)
+            self.exclusions_action_finished.emit("remove", success, [])
             self.refresh_exclusions()
         elif action == "clear_exclusions":
             _, success = run_cli_command(["site-exclusions", "clear"])
-            self.exclusions_action_finished.emit("clear", success)
+            self.exclusions_action_finished.emit("clear", success, [])
             self.refresh_exclusions()
         elif action.startswith("connect_to:"):
             location = action.split(":", 1)[1]
@@ -924,7 +976,8 @@ class AdGuardVPNApp(QWidget):
         self.current_location_name = ""
         self.action_pending = False  # a connect/disconnect is queued or running
         self.exclusions_mode = ""
-        
+        self.exclusions_notice = ""  # shown once, after the next list refresh
+
         self.external_ip_refresh_in_progress = False
         self.current_ip_str = ""
         self.refresh_in_progress = False
@@ -2336,7 +2389,8 @@ class AdGuardVPNApp(QWidget):
         layout.addWidget(self.exclusions_list)
 
         self.exclusions_status = QLabel(self.t("exclusions_loading"))
-        self.exclusions_status.setStyleSheet("color: #888888; font-size: 11px;")
+        self.exclusions_status.setStyleSheet(EXCLUSIONS_STATUS_STYLE)
+        self.exclusions_status.setWordWrap(True)
         layout.addWidget(self.exclusions_status)
 
         self.exclusion_input = QLineEdit()
@@ -2377,9 +2431,10 @@ class AdGuardVPNApp(QWidget):
         return self.t("exclusions_dialog_info")
 
     def on_exclusions_updated(self, mode, exclusions, success):
+        # A failed read must not turn the counter into 0: keep the last known value.
         if success:
             self.exclusions_mode = mode
-        self.exclusions_count = len(exclusions) if success else 0
+            self.exclusions_count = len(exclusions)
         self.exclusions_btn.setText(f"{self.t('exclusions_btn')} ({self.exclusions_count})")
         
         if not getattr(self, "exclusions_dialog", None):
@@ -2391,18 +2446,29 @@ class AdGuardVPNApp(QWidget):
         self.exclusions_info.setText(self.exclusions_info_text())
         self.exclusions_list.clear()
         self.exclusions_list.addItems(exclusions)
-        self.exclusions_status.setText(
-            self.t("no_exclusions") if not exclusions else self.t("exclusions_count", count=len(exclusions))
-        )
+        if self.exclusions_notice:
+            self.exclusions_status.setStyleSheet(EXCLUSIONS_STATUS_STYLE_WARN)
+            self.exclusions_status.setText(self.exclusions_notice)
+            self.exclusions_notice = ""
+        else:
+            self.exclusions_status.setStyleSheet(EXCLUSIONS_STATUS_STYLE)
+            self.exclusions_status.setText(
+                self.t("no_exclusions") if not exclusions else self.t("exclusions_count", count=len(exclusions))
+            )
 
-    def on_exclusions_action_finished(self, action, success):
+    def on_exclusions_action_finished(self, action, success, rejected):
         if not getattr(self, "exclusions_dialog", None):
             return
         if success:
             if action == "add":
-                self.exclusion_input.clear()
+                # Keep what the CLI refused in the field so it can be corrected.
+                self.exclusion_input.setText(" ".join(rejected))
+                if rejected:
+                    self.exclusions_notice = self.t("exclusions_rejected", items=", ".join(rejected))
+            self.exclusions_status.setStyleSheet(EXCLUSIONS_STATUS_STYLE)
             self.exclusions_status.setText(self.t("exclusions_updating"))
         else:
+            self.exclusions_status.setStyleSheet(EXCLUSIONS_STATUS_STYLE_WARN)
             self.exclusions_status.setText(self.t("exclusions_error"))
 
     def add_exclusions(self):
@@ -2481,6 +2547,14 @@ class AdGuardVPNApp(QWidget):
         super().showEvent(event)
         if self.locations_dirty and self.raw_locations:
             self.render_locations()
+        self.worker.request_action("refresh_exclusions")
+
+    def changeEvent(self, event):
+        # The list lives in the CLI and can be edited outside the window; re-read
+        # it whenever the window regains focus so the counter never goes stale.
+        super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and self.isActiveWindow():
+            self.worker.request_action("refresh_exclusions")
 
     def closeEvent(self, event):
         self.saved_window_pos = (self.pos().x(), self.pos().y())
