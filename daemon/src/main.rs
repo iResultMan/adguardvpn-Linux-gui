@@ -1,7 +1,7 @@
 //! adguardvpn-tray: the resident part of AdGuard VPN GUI for Linux.
 //!
 //! One icon in the tray and a short menu: status line, public IP, connect or
-//! disconnect, open the settings window, quit. Everything it does outside its
+//! disconnect, refresh, open the settings window, quit. Everything it does outside its
 //! own process is running `adguardvpn-cli` (status, connect, disconnect),
 //! `curl` for the public IP, and the Python window on request. It opens no
 //! network connection itself.
@@ -10,8 +10,11 @@
 //! creates `vpn.socket` and `vpn.pid` in its data directory when the VPN
 //! service starts and removes them when it stops (inotify), the kernel
 //! announces the tunnel interface coming and going (netlink), the user opens
-//! the menu or clicks connect/disconnect, and a "connecting" state is
-//! re-checked once a second until it settles.
+//! the menu or clicks refresh or connect/disconnect. Two follow-ups run on
+//! their own, because a tunnel coming up or recovering may announce nothing:
+//! while the state is not settled (connecting, reconnecting, unreadable) it is
+//! re-checked until it settles, and a "disconnected" answer is looked at three
+//! more times, as an event can arrive before the new tunnel is up.
 
 use std::io::Read;
 use std::os::linux::net::SocketAddrExt;
@@ -47,6 +50,8 @@ enum Cmd {
     OpenWindow,
     Quit,
     Refresh,
+    /// The menu item: status and public IP, even if nothing seems to differ.
+    RefreshAll,
     IpResult(String, String),
 }
 
@@ -67,6 +72,7 @@ fn t(lang: Lang, key: &str) -> &'static str {
         (Lang::Ru, "connect") => "Подключиться",
         (Lang::Ru, "disconnect") => "Отключиться",
         (Lang::Ru, "working") => "Выполняется…",
+        (Lang::Ru, "refresh") => "Обновить",
         (Lang::Ru, "open_window") => "Настройки",
         (Lang::Ru, "quit") => "Выйти",
         (_, "connected") => "Connected",
@@ -78,6 +84,7 @@ fn t(lang: Lang, key: &str) -> &'static str {
         (_, "connect") => "Connect",
         (_, "disconnect") => "Disconnect",
         (_, "working") => "Working…",
+        (_, "refresh") => "Refresh",
         (_, "open_window") => "Settings",
         (_, "quit") => "Quit",
         _ => key_fallback(key),
@@ -139,12 +146,13 @@ fn parse_status(output: &str) -> Conn {
         let loc = location_from(first, rest.len());
         return Conn::Connected(loc);
     }
+    for prefix in ["connecting to", "reconnecting to", "connection lost. waiting to reconnect to"] {
+        if let Some(rest) = low.strip_prefix(prefix) {
+            return Conn::Connecting(location_from(first, rest.len()));
+        }
+    }
     if low.starts_with("connecting") || low.contains("is starting") {
-        let loc = match low.strip_prefix("connecting to") {
-            Some(rest) => location_from(first, rest.len()),
-            None => String::new(),
-        };
-        return Conn::Connecting(loc);
+        return Conn::Connecting(String::new());
     }
     if low.contains("disconnected") || low.contains("not connected") {
         return Conn::Disconnected;
@@ -252,6 +260,18 @@ fn query_ip() -> Option<(String, String)> {
 }
 
 // ------------------------------------------------------------- events ----
+
+/// How soon to look again without an event. `tries` counts the own re-checks
+/// that found nothing new. Unsettled states: once a second, later every 15 s.
+/// "Disconnected": three more looks, then trust it. `None` means stop.
+fn recheck_after(conn: &Conn, tries: u32) -> Option<Duration> {
+    let secs = match conn {
+        Conn::Connecting(_) | Conn::Unknown => Some(if tries < 60 { 1 } else { 15 }),
+        Conn::Disconnected => [2, 5, 10].get(tries as usize).copied(),
+        _ => None,
+    };
+    secs.map(Duration::from_secs)
+}
 
 fn cli_data_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(CLI_DATA_DIR))
@@ -506,12 +526,13 @@ impl ksni::Tray for Tray {
         items.push(MenuItem::Separator);
         let can_toggle = matches!(self.conn, Conn::Connected(_) | Conn::Connecting(_) | Conn::Disconnected | Conn::Unknown);
         if can_toggle {
-            let connected = self.is_connected();
+            // While connecting too, so that a reconnect loop can be stopped.
+            let can_disconnect = matches!(self.conn, Conn::Connected(_) | Conn::Connecting(_));
             items.push(
                 StandardItem {
                     label: if self.busy {
                         t(lang, "working").to_string()
-                    } else if connected {
+                    } else if can_disconnect {
                         t(lang, "disconnect").to_string()
                     } else {
                         t(lang, "connect").to_string()
@@ -520,7 +541,7 @@ impl ksni::Tray for Tray {
                     activate: Box::new(move |tray: &mut Self| {
                         if !tray.busy {
                             tray.busy = true;
-                            let _ = tray.tx.send(if connected { Cmd::Disconnect } else { Cmd::Connect });
+                            let _ = tray.tx.send(if can_disconnect { Cmd::Disconnect } else { Cmd::Connect });
                         }
                     }),
                     ..Default::default()
@@ -528,6 +549,16 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
+        items.push(
+            StandardItem {
+                label: t(lang, "refresh").to_string(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(Cmd::RefreshAll);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         items.push(
             StandardItem {
                 label: t(lang, "open_window").to_string(),
@@ -639,7 +670,8 @@ fn main() {
         thread::spawn(move || watch_links(t));
     }
     let _ = tx.send(Cmd::Refresh);
-    let mut settle_checks = 0u32;
+    let mut recheck_tries = 0u32;
+    let mut recheck_at: Option<Instant> = None;
     let delayed_refresh = {
         let tx = tx.clone();
         move |after: Duration| {
@@ -652,32 +684,34 @@ fn main() {
     };
 
     loop {
-        let cmd = match rx.recv() {
+        let received = match recheck_at {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(mpsc::RecvTimeoutError::from),
+        };
+        let own_recheck = matches!(received, Err(mpsc::RecvTimeoutError::Timeout));
+        let cmd = match received {
             Ok(c) => c,
-            Err(_) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => Cmd::Refresh,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         match cmd {
-            Cmd::Refresh => {
+            Cmd::Refresh | Cmd::RefreshAll => {
                 let conn = query_status();
-                if conn != last_conn {
+                let changed = conn != last_conn;
+                if changed {
                     let lang = read_lang();
                     handle.update(|tray| {
                         tray.conn = conn.clone();
                         tray.lang = lang;
                     });
-                    if matches!(conn, Conn::Connected(_) | Conn::Disconnected) {
-                        request_ip();
-                    }
                     last_conn = conn.clone();
                 }
-                // "Connecting" is transient: look again shortly, a bounded
-                // number of times, instead of waiting for the next event.
-                if matches!(conn, Conn::Connecting(_)) && settle_checks < 60 {
-                    settle_checks += 1;
-                    delayed_refresh(Duration::from_secs(1));
-                } else if !matches!(conn, Conn::Connecting(_)) {
-                    settle_checks = 0;
+                if matches!(cmd, Cmd::RefreshAll) || (changed && matches!(conn, Conn::Connected(_) | Conn::Disconnected)) {
+                    request_ip();
                 }
+                // An outside event or a new answer starts the count over.
+                recheck_tries = if own_recheck && !changed { recheck_tries.saturating_add(1) } else { 0 };
+                recheck_at = recheck_after(&conn, recheck_tries).map(|after| Instant::now() + after);
             }
             Cmd::Connect | Cmd::Disconnect => {
                 let args: &[&str] = if matches!(cmd, Cmd::Disconnect) { &["disconnect"] } else { &["connect", "-y"] };
@@ -715,8 +749,22 @@ mod tests {
         assert_eq!(parse_status("VPN is disconnected"), Conn::Disconnected);
         assert_eq!(parse_status("VPN is starting"), Conn::Connecting(String::new()));
         assert_eq!(parse_status("Connecting to \x1b[1mPARIS\x1b[0m in TUN mode"), Conn::Connecting("Paris".into()));
+        assert_eq!(parse_status("Reconnecting to \x1b[1mDENVER\x1b[0m in TUN mode"), Conn::Connecting("Denver".into()));
+        assert_eq!(parse_status("Connection lost. Waiting to reconnect to \x1b[1mDENVER\x1b[0m in TUN mode"), Conn::Connecting("Denver".into()));
         assert_eq!(parse_status("You are not logged in"), Conn::LoggedOut);
         assert_eq!(parse_status(""), Conn::Unknown);
+    }
+
+    #[test]
+    fn rechecks_until_the_answer_can_be_trusted() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(recheck_after(&Conn::Unknown, 0), secs(1));
+        assert_eq!(recheck_after(&Conn::Connecting(String::new()), 60), secs(15));
+        assert_eq!(recheck_after(&Conn::Connected("Denver".into()), 0), None);
+        assert_eq!(recheck_after(&Conn::Disconnected, 0), secs(2));
+        assert_eq!(recheck_after(&Conn::Disconnected, 2), secs(10));
+        assert_eq!(recheck_after(&Conn::Disconnected, 3), None);
+        assert_eq!(recheck_after(&Conn::LoggedOut, 0), None);
     }
 
     #[test]

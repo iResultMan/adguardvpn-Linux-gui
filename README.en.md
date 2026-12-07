@@ -31,6 +31,7 @@ IP, and the settings window. Its menu is drawn by the panel itself:
 - Connected: Denver
 - IP 169.150.231.81 · Denver, Colorado, United States
 - Connect / Disconnect
+- Refresh
 - Settings
 - Quit
 
@@ -47,8 +48,11 @@ Neither process contains VPN logic. Both run `adguardvpn-cli status` and
 show the answer. The daemon has no polling timer; it re-reads the state on
 events only: the CLI creates and removes `vpn.socket` in its data directory
 when the service starts and stops (inotify), the kernel announces the tunnel
-interface (netlink), plus menu opening and the user's own actions. Idle, it
-runs nothing. The window polls every 2 seconds while it is open. Everything
+interface (netlink), plus menu opening and the user's own actions. It
+re-checks by itself in two cases: while the state is not settled (connecting,
+reconnecting, an unreadable answer), once a second at first and later every 15
+seconds; and three more times after a "disconnected" answer, as the event can
+arrive before the tunnel is up. Idle in a settled state, it runs nothing. The window polls every 2 seconds while it is open. Everything
 else is a CLI call too:
 
 | Action | Command |

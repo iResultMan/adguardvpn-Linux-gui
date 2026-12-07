@@ -55,6 +55,11 @@ class StatusParsing(unittest.TestCase):
     def test_starting_is_connecting(self):
         self.assertEqual(AdGuard.parse_status_output(STATUS_STARTING)[0], "connecting")
 
+    def test_reconnect_lines_are_connecting(self):
+        for line in ("Reconnecting to DENVER in TUN mode",
+                     "Connection lost. Waiting to reconnect to DENVER in TUN mode"):
+            self.assertEqual(AdGuard.parse_status_output(line), ("connecting", "DENVER"))
+
     def test_connecting_with_location(self):
         self.assertEqual(AdGuard.parse_status_output(STATUS_CONNECTING), ("connecting", "NEW YORK"))
 

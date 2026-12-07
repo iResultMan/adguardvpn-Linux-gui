@@ -404,7 +404,8 @@ def parse_status_output(out_text):
     state is one of "connected", "connecting", "disconnected", "logged_out",
     "unknown". The CLI prints e.g. "Connected to DENVER in TUN mode, running
     on tun0", "VPN is disconnected", "VPN is starting", "Connecting to X in
-    TUN mode", "You are not logged in".
+    TUN mode", "Reconnecting to X in TUN mode", "Connection lost. Waiting to
+    reconnect to X in TUN mode", "You are not logged in".
     """
     clean = strip_ansi(out_text)
     first = clean.strip().splitlines()[0].strip() if clean.strip() else ""
@@ -416,13 +417,11 @@ def parse_status_output(out_text):
         if " in " in loc:
             loc = loc.split(" in ")[0]
         return "connected", loc.strip()
+    for prefix in ("connecting to", "reconnecting to", "connection lost. waiting to reconnect to"):
+        if low.startswith(prefix):
+            return "connecting", first[len(prefix):].split(" in ")[0].strip()
     if low.startswith("connecting") or "is starting" in low:
-        loc = ""
-        if low.startswith("connecting to"):
-            loc = first[len("connecting to"):].strip()
-            if " in " in loc:
-                loc = loc.split(" in ")[0]
-        return "connecting", loc.strip()
+        return "connecting", ""
     if "disconnected" in low or "not connected" in low:
         return "disconnected", ""
     return "unknown", ""
@@ -963,7 +962,7 @@ class VPNWorker(QThread):
 class AdGuardVPNApp(QWidget):
     def __init__(self):
         super().__init__()
-        self.is_connected = False
+        self.can_disconnect = False
         self.is_logged_in = True
         self.current_user_email = ""
         self.is_premium = False
@@ -1152,7 +1151,7 @@ class AdGuardVPNApp(QWidget):
 
         # Update button text
         if hasattr(self, "toggle_btn"):
-            self.update_btn_style(self.is_connected)
+            self.update_btn_style(self.can_disconnect)
 
         # Update status text immediately
         if hasattr(self, "status_label"):
@@ -1996,8 +1995,8 @@ class AdGuardVPNApp(QWidget):
             else:
                 item.setHidden(True)
 
-    def update_btn_style(self, is_connected):
-        if is_connected:
+    def update_btn_style(self, can_disconnect):
+        if can_disconnect:
             self.toggle_btn.setText(self.t("disconnect"))
             self.toggle_btn.setStyleSheet("""
                 QPushButton {
@@ -2049,7 +2048,7 @@ class AdGuardVPNApp(QWidget):
         prev_state = self.connection_state
         prev_location = self.current_location_name
         self.connection_state = state
-        self.is_connected = state == "connected"
+        self.can_disconnect = state in ("connected", "connecting")
         if state == "connected":
             self.current_location_name = self.pretty_location(location)
         elif state == "disconnected":
@@ -2106,7 +2105,7 @@ class AdGuardVPNApp(QWidget):
                 f"<span style='font-size: 15pt; color: #FFFFFF; font-weight: bold;'>{loc or self.t('connecting')}</span>"
                 f"</div>"
             )
-            self.toggle_btn.setEnabled(False)
+            self.toggle_btn.setEnabled(True)
         elif state == "disconnected":
             display_text = (
                 f"<div style='text-align: center;'>"
@@ -2129,12 +2128,12 @@ class AdGuardVPNApp(QWidget):
             self.toggle_btn.setEnabled(True)
 
         self.status_label.setText(display_text)
-        self.update_btn_style(self.is_connected)
+        self.update_btn_style(self.can_disconnect)
         if self.action_pending:
             # The status poll must not re-arm the button mid-action: a second
             # click of a double click would otherwise undo the first one.
             self.toggle_btn.setEnabled(False)
-            self.toggle_btn.setText(self.t("disconnecting") if self.is_connected else self.t("connecting"))
+            self.toggle_btn.setText(self.t(self.pending_label))
 
     def show_ip_refreshing(self):
         if hasattr(self, "ip_click_btn"):
@@ -2502,8 +2501,9 @@ class AdGuardVPNApp(QWidget):
             return
         self.action_pending = True
         self.toggle_btn.setEnabled(False)
-        self.toggle_btn.setText(self.t("disconnecting") if self.is_connected else self.t("connecting"))
-        if self.is_connected:
+        self.pending_label = "disconnecting" if self.can_disconnect else "connecting"
+        self.toggle_btn.setText(self.t(self.pending_label))
+        if self.can_disconnect:
             self.worker.request_action("disconnect")
         else:
             selected = self.locations_list.currentItem()
@@ -2518,7 +2518,8 @@ class AdGuardVPNApp(QWidget):
             return
         self.action_pending = True
         self.toggle_btn.setEnabled(False)
-        self.toggle_btn.setText(self.t("connecting"))
+        self.pending_label = "connecting"
+        self.toggle_btn.setText(self.t(self.pending_label))
         self.show_ip_refreshing()
         identifier = item.data(Qt.UserRole)
         self.worker.request_action(f"connect_to:{identifier}")
